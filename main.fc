@@ -1,23 +1,27 @@
-// FinCore v0.40.0 Zero-GC TCP Echo Server
+// FinCore v0.40.0 Zero-GC M:N Coroutine TCP Echo Server
 //
-// Showcases FinCore's Minimal & Dependent Core:
+// Showcases FinCore's Minimal & Dependent Core + M:N epoll Fiber Scheduler:
+//   - M:N cooperative coroutines (`NewFiberScope(workers, MaxConns)`) multiplexed
+//     across a configurable pool of CPU worker threads (`ECHO_WORKERS`, 1..32) via epoll(7)
+//   - 10,000 concurrent connections in ONE contiguous demand-paged mmap region (32 KiB fiber stacks)
 //   - Dependent types & refinements (`ConnBufType(BufSize)`, `Port`, `n <= len(data)`)
 //   - Unified algebraic effects (`cap.ConnIO`) & Koka-style `with` ZLayer sugar
 //   - Linear resource safety (`Listener`, `Conn` closed deterministically via `defer`)
 //   - Two-tier totality (Layer-2 Total `WriteAll` + Layer-3 `with Guarded` server loop)
-//   - Bounded structured concurrency (`scope conns := NewScope(MaxConns)`) with
-//     automatic closure effect inference and graceful SIGINT/SIGTERM drain.
 package main with Net, Listener, Conn, Signals, Stdio, Env, Context, Guarded
 
 import (
 	"std/cap"
 	"std/core"
+	"std/strconv"
 	"github.com/fincore-lang/tcp-echo/echo"
 )
 
 const (
-	MaxConns    = 1024
-	DefaultAddr = "0.0.0.0:8080"
+	DefaultWorkers usize = 4
+	MaxWorkers     usize = 32
+	MaxConns       usize = 10000
+	DefaultAddr          = "0.0.0.0:8080"
 )
 
 // withConn wraps a linear `Conn` into a scoped `cap.ConnIO` effect layer and
@@ -47,15 +51,56 @@ func withConn(conn Conn, body func(cap.ConnIO) with Guarded) with Guarded {
 	}
 }
 
-// serve accepts connections on `ln` until `drainCtx` is cancelled, then drains
-// active connections cleanly up to `drainHorizon`.
-func serve(ln Listener, drainCtx Context, idleTimeout u64, drainHorizon u64) error with Guarded {
+// parseWorkers parses a worker thread count string and clamps it to [1, MaxWorkers].
+func parseWorkers(raw string) usize {
+	if len(raw) == 0 {
+		return DefaultWorkers
+	}
+	v, ok := strconv.ParseUint(const []byte(raw), 10)
+	if !ok || v == 0 {
+		return DefaultWorkers
+	}
+	if v > u64(MaxWorkers) {
+		return MaxWorkers
+	}
+	return usize(v)
+}
+
+func resolveWorkers(env Env) usize {
+	if val, ok := env.GetEnv("ECHO_WORKERS"); ok {
+		return parseWorkers(val)
+	}
+	return DefaultWorkers
+}
+
+func resolveAddr(env Env) string {
+	if env.ArgsCount() >= 2 {
+		return env.Arg(1)
+	}
+	if val, ok := env.GetEnv("ECHO_ADDR"); ok && len(val) > 0 {
+		return val
+	}
+	return DefaultAddr
+}
+
+// serve accepts connections on `ln` and multiplexes up to `MaxConns` (10,000)
+// coroutines across `workers` OS CPU threads via FinCore's M:N epoll FiberScope.
+func serve(ln Listener, drainCtx Context, workers usize, idleTimeout u64, drainHorizon u64) error with Guarded {
 	defer ln.Close()
+
+	// Static upper-bound guard required by E3014 (unbounded scope capacity check).
+	w := workers
+	if w < 1 {
+		w = DefaultWorkers
+	}
+	if w > MaxWorkers {
+		w = MaxWorkers
+	}
 
 	hardCtx, cancelHard := NewContext()
 	defer cancelHard()
 
-	scope conns := NewScope(MaxConns) {
+	scope conns := NewFiberScope(w, MaxConns) {
 		for {
 			if err := conns.Ready(drainCtx); err != nil {
 				break
@@ -85,18 +130,9 @@ func serve(ln Listener, drainCtx Context, idleTimeout u64, drainHorizon u64) err
 	return nil
 }
 
-func resolveAddr(env Env) string {
-	if env.ArgsCount() >= 2 {
-		return env.Arg(1)
-	}
-	if val, ok := env.GetEnv("ECHO_ADDR"); ok && len(val) > 0 {
-		return val
-	}
-	return DefaultAddr
-}
-
 func main(net Net, sig Signals, io Stdio, env Env) error with Guarded {
 	addr := resolveAddr(env)
+	workers := resolveWorkers(env)
 
 	ln, err := net.ListenTCP(addr)
 	if err != nil {
@@ -105,12 +141,12 @@ func main(net Net, sig Signals, io Stdio, env Env) error with Guarded {
 
 	var addrBuf [64]byte
 	bound := ln.Addr(addrBuf[:])
-	var msgBuf [192]byte
-	n := formatTo(msgBuf[:], "tcp-echo listening on %s (max_conns=%d, buf=%d B)\n", bound, MaxConns, echo.BufSize)
+	var msgBuf [256]byte
+	n := formatTo(msgBuf[:], "tcp-echo listening on %s (workers=%d, max_conns=%d, buf=%d B)\n", bound, workers, MaxConns, echo.BufSize)
 	_ = io.WriteStdout(msgBuf[:n])
 
 	drainCtx, stopSignals := sig.NotifyContext(SIGINT, SIGTERM)
 	defer stopSignals()
 
-	return serve(ln, drainCtx, echo.IdleTimeout, echo.DrainHorizon)
+	return serve(ln, drainCtx, workers, echo.IdleTimeout, echo.DrainHorizon)
 }
