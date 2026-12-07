@@ -1,17 +1,17 @@
 // FinCore v0.40.0 Zero-GC M:N Coroutine TCP Echo Server
 //
-// Showcases FinCore's Minimal & Dependent Core + M:N epoll Fiber Scheduler:
+// Zero `Context` plumbing anywhere (`drainCtx`, `hardCtx`, `readCtx` are gone!):
+//   - Structured ambient cancellation (`Signals.CancelOn(scope, ...)`, `Scope.Cancel()`,
+//     lexical `timeout(dur) { ... }`, lexical `shield(dur) { ... }`, `Cancelled()`)
 //   - M:N cooperative coroutines (`NewFiberScope(workers, MaxConns)`) multiplexed
 //     across a configurable pool of CPU worker threads (`ECHO_WORKERS`, 1..32) via epoll(7)
-//   - 10,000 concurrent connections in ONE contiguous demand-paged mmap region (32 KiB fiber stacks)
+//   - 10,000 concurrent connections in ONE contiguous demand-paged mmap region (32 KiB stacks)
 //   - Dependent types & refinements (`ConnBufType(BufSize)`, `Port`, `n <= len(data)`)
-//   - Unified algebraic effects (`cap.ConnIO`) & Koka-style `with` ZLayer sugar
+//   - Unified algebraic effects (`echo.ConnIO`) & Koka-style `with` ZLayer sugar
 //   - Linear resource safety (`Listener`, `Conn` closed deterministically via `defer`)
-//   - Two-tier totality (Layer-2 Total `WriteAll` + Layer-3 `with Guarded` server loop)
-package main with Net, Listener, Conn, Signals, Stdio, Env, Context, Guarded
+package main with Net, Listener, Conn, Signals, Stdio, Env, Scope, Guarded
 
 import (
-	"std/cap"
 	"std/core"
 	"std/strconv"
 	"github.com/fincore-lang/tcp-echo/echo"
@@ -24,23 +24,23 @@ const (
 	DefaultAddr          = "0.0.0.0:8080"
 )
 
-// withConn wraps a linear `Conn` into a scoped `cap.ConnIO` effect layer and
-// guarantees deterministic `conn.Close()` on exit via `defer`.
-func withConn(conn Conn, body func(cap.ConnIO) with Guarded) with Guarded {
+// withConn wraps a linear `Conn` into a scoped `echo.ConnIO` effect layer and
+// guarantees deterministic `conn.Close()` on exit via `defer` — zero Context!
+func withConn(conn Conn, body func(echo.ConnIO) with Guarded) with Guarded {
 	defer conn.Close()
-	handle (io cap.ConnIO) {
+	handle (io echo.ConnIO) {
 		body(io)
 	} with io {
-		Read(ctx, dst) -> {
-			n, err := conn.Read(ctx, dst)
+		Read(dst) -> {
+			n, err := conn.Read(dst)
 			if err != nil {
 				resume(core.Result[usize, error].Err(err))
 			} else {
 				resume(core.Result[usize, error].Ok(n))
 			}
 		}
-		Write(ctx, data) -> {
-			n, err := conn.Write(ctx, data)
+		Write(data) -> {
+			n, err := conn.Write(data)
 			if err != nil {
 				resume(core.Result[usize, error].Err(err))
 			} else {
@@ -83,10 +83,35 @@ func resolveAddr(env Env) string {
 	return DefaultAddr
 }
 
-// serve accepts connections on `ln` and multiplexes up to `MaxConns` (10,000)
-// coroutines across `workers` OS CPU threads via FinCore's M:N epoll FiberScope.
-func serve(ln Listener, drainCtx Context, workers usize, idleTimeout u64, drainHorizon u64) error with Guarded {
+// acceptLoop runs inside `conns` so `conns.Cancel()` (or `sig.CancelOn(conns, ...)`)
+// wakes `ln.Accept()` and every active connection coroutine atomically via epoll!
+func acceptLoop(conns Scope, ln Listener, idleTimeout u64, drainHorizon u64) with Guarded {
 	defer ln.Close()
+
+	for Cancelled() == nil {
+		if err := conns.Ready(); err != nil {
+			break
+		}
+
+		conn, err := ln.Accept()
+		if err != nil {
+			if Cancelled() != nil {
+				break
+			}
+			continue
+		}
+
+		// Automatic closure effect inference + Koka `with` ZLayer sugar!
+		_ = conns.Go(func() {
+			with io := withConn(conn)
+			_ = echo.HandleConn(io, idleTimeout, drainHorizon)
+		})
+	}
+}
+
+func main(net Net, sig Signals, io Stdio, env Env) error with Guarded {
+	addr := resolveAddr(env)
+	workers := resolveWorkers(env)
 
 	// Static upper-bound guard required by E3014 (unbounded scope capacity check).
 	w := workers
@@ -97,43 +122,6 @@ func serve(ln Listener, drainCtx Context, workers usize, idleTimeout u64, drainH
 		w = MaxWorkers
 	}
 
-	hardCtx, cancelHard := NewContext()
-	defer cancelHard()
-
-	scope conns := NewFiberScope(w, MaxConns) {
-		for {
-			if err := conns.Ready(drainCtx); err != nil {
-				break
-			}
-
-			conn, err := ln.Accept(drainCtx)
-			if err != nil {
-				if drainCtx.Done() {
-					break
-				}
-				continue
-			}
-
-			// Automatic closure effect inference + Koka `with` ZLayer sugar!
-			conns.Go(func() {
-				with io := withConn(conn)
-				_ = echo.HandleConn(drainCtx, hardCtx, io, idleTimeout)
-			})
-		}
-
-		if !conns.WaitTimeout(drainHorizon) {
-			cancelHard()
-			conns.Wait()
-		}
-	}
-
-	return nil
-}
-
-func main(net Net, sig Signals, io Stdio, env Env) error with Guarded {
-	addr := resolveAddr(env)
-	workers := resolveWorkers(env)
-
 	ln, err := net.ListenTCP(addr)
 	if err != nil {
 		return err
@@ -142,11 +130,14 @@ func main(net Net, sig Signals, io Stdio, env Env) error with Guarded {
 	var addrBuf [64]byte
 	bound := ln.Addr(addrBuf[:])
 	var msgBuf [256]byte
-	n := formatTo(msgBuf[:], "tcp-echo listening on %s (workers=%d, max_conns=%d, buf=%d B)\n", bound, workers, MaxConns, echo.BufSize)
+	n := formatTo(msgBuf[:], "tcp-echo listening on %s (workers=%d, max_conns=%d, buf=%d B)\n", bound, w, MaxConns, echo.BufSize)
 	_ = io.WriteStdout(msgBuf[:n])
 
-	drainCtx, stopSignals := sig.NotifyContext(SIGINT, SIGTERM)
-	defer stopSignals()
-
-	return serve(ln, drainCtx, workers, echo.IdleTimeout, echo.DrainHorizon)
+	scope conns := NewFiberScope(w, MaxConns) {
+		sig.CancelOn(conns, SIGINT, SIGTERM)
+		_ = conns.Go(func() {
+			acceptLoop(conns, ln, echo.IdleTimeout, echo.DrainHorizon)
+		})
+	}
+	return nil
 }

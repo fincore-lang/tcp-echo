@@ -1,9 +1,13 @@
 # tcp-echo
 
-Zero-GC, zero-`libc`, statically compiled **M:N coroutine** TCP echo server written in **FinCore v0.40.0** (Minimal & Dependent Core).
+Zero-GC, zero-`libc`, zero-`Context` **M:N coroutine** TCP echo server written in **FinCore v0.40.0** (Minimal & Dependent Core).
 
 ## Highlights
 
+- **Structured Ambient Cancellation — ZERO `Context` / `drainCtx` plumbing:**
+  - `sig.CancelOn(conns, SIGINT, SIGTERM)` and `conns.Cancel()` cancel the accept loop and all active connection coroutines atomically via `epoll`.
+  - Lexical `timeout(idleTimeout) { ... }` sets per-operation deadlines automatically on the current coroutine.
+  - Lexical `shield(drainHorizon) { ... }` opens a bounded uncancelable grace window so in-flight writes and `CloseWrite()` complete cleanly on shutdown.
 - **M:N `epoll(7)` Coroutine Scheduler (`NewFiberScope`):**
   - Multiplexes up to **`10,000` concurrent coroutines** (`MaxConns = 10000`) onto a configurable pool of OS CPU worker threads (`ECHO_WORKERS=1..32`, default `4`) — zero `clone(2)` per connection!
   - All fiber stacks (`32 KiB` each, demand-paged by Linux) and descriptors live in one contiguous `mmap` region freed in $O(1)$ on exit.
@@ -13,10 +17,10 @@ Zero-GC, zero-`libc`, statically compiled **M:N coroutine** TCP echo server writ
   - Dependent return refinement `(n usize where n <= len(data), err error)` proven statically by FinCore's linear prover.
   - Value refinement `type Port = u16 where self > 0`.
 - **Unified algebraic effects & Koka-style `with` ZLayers:**
-  - Protocol logic (`echo.HandleConn`, `echo.WriteAll`) depends only on `cap.ConnIO` — tested in microseconds with zero sockets (`echo/echo_test.fc`) and wired to live TCP sockets via `with io := withConn(conn)` (`main.fc`).
+  - Protocol logic (`echo.HandleConn`, `echo.WriteAll`) depends only on `echo.ConnIO` — tested in microseconds with zero sockets (`echo/echo_test.fc`) and wired to live TCP sockets via `with io := withConn(conn)` (`main.fc`).
 - **Linear resource safety & two-tier totality (`Total` < `with Guarded`):**
   - `Listener` and `Conn` are `linear` types closed deterministically via `defer`.
-  - `echo.WriteAll` is **Layer-2 Total** (`decreases(len(rem))`); `echo.HandleConn` and `serve` are **Layer-3 `with Guarded`** (`E4006`).
+  - `echo.WriteAll` is **Layer-2 Total** (`decreases(len(rem))`); `echo.HandleConn` and `acceptLoop` are **Layer-3 `with Guarded`** (`E4006`).
 
 ## Configuration
 

@@ -1,7 +1,6 @@
 package echo
 
 import (
-	"std/cap"
 	"std/core"
 	"std/testing"
 )
@@ -14,19 +13,16 @@ func TestConnBufDependentTypeAndPortRefinement(t *testing.T) {
 }
 
 func TestWriteAllHandlesPartialWrites(t *testing.T) {
-	ctx, cancel := NewContext()
-	defer cancel()
-
 	var out [32]byte
 	var pos usize = 0
 	var writeCalls u64 = 0
 
-	// Custom Tier-1 handler simulating 3-byte partial writes to exercise WriteAll's shrinking loop!
-	err := handle (io cap.ConnIO) {
-		WriteAll(ctx, io, const []byte("hello-fincore"))
+	// Custom Tier-1 handler simulating 3-byte partial writes — zero Context, zero sockets!
+	err := handle (io ConnIO) {
+		WriteAll(io, const []byte("hello-fincore"))
 	} with io {
-		Read(_, _) -> resume(core.Result[usize, error].Ok(0))
-		Write(_, data) -> {
+		Read(_) -> resume(core.Result[usize, error].Ok(0))
+		Write(data) -> {
 			writeCalls++
 			n := len(data)
 			if n > 3 {
@@ -47,21 +43,15 @@ func TestWriteAllHandlesPartialWrites(t *testing.T) {
 }
 
 func TestHandleConnZeroSocketInMemory(t *testing.T) with Guarded {
-	drainCtx, stopDrain := NewContext()
-	defer stopDrain()
-	hardCtx, stopHard := NewContext()
-	defer stopHard()
-
 	var out [64]byte
 	var written usize = 0
 
-	// Pure in-memory ConnIO mock (zero sockets, deterministic microsecond test!)
 	payload := "ping from fincore v0.40\n"
 	var readPos usize = 0
-	stats := handle (io cap.ConnIO) {
-		HandleConn(drainCtx, hardCtx, io, IdleTimeout)
+	stats := handle (io ConnIO) {
+		HandleConn(io, IdleTimeout, DrainHorizon)
 	} with io {
-		Read(_, dst) -> {
+		Read(dst) -> {
 			if readPos >= len(payload) {
 				resume(core.Result[usize, error].Ok(0))
 			} else {
@@ -74,7 +64,7 @@ func TestHandleConnZeroSocketInMemory(t *testing.T) with Guarded {
 				resume(core.Result[usize, error].Ok(n))
 			}
 		}
-		Write(_, data) -> {
+		Write(data) -> {
 			n := usize(0)
 			for i := usize(0); i < len(data) && written < len(out); i++ {
 				out[written] = data[i]
@@ -93,23 +83,34 @@ func TestHandleConnZeroSocketInMemory(t *testing.T) with Guarded {
 	t.AssertEqStr(out[:written], payload, "echoed output matches input byte-for-byte")
 }
 
-func TestHandleConnGracefulDrainCallsCloseWrite(t *testing.T) with Guarded {
-	drainCtx, cancelDrain := NewContext()
-	cancelDrain() // already draining!
-	hardCtx, cancelHard := NewContext()
-	defer cancelHard()
+func TestHandleConnGracefulDrainViaScopeCancel(t *testing.T, clock Clock) with Guarded {
+	var closedWrite Atomic[u64]
+	cw := &closedWrite
 
-	closedWrite := false
-	handle (io cap.ConnIO) {
-		_ = HandleConn(drainCtx, hardCtx, io, IdleTimeout)
-	} with io {
-		Read(_, _) -> resume(core.Result[usize, error].Ok(0))
-		Write(_, _) -> resume(core.Result[usize, error].Ok(0))
-		CloseWrite() -> {
-			closedWrite = true
-			resume(nil)
-		}
+	// Real structured cancellation via `Scope.Cancel()` + `shield(...)` — zero Context!
+	scope s := NewFiberScope(2, 4) {
+		_ = s.Go(func() {
+			handle (io ConnIO) {
+				_ = HandleConn(io, 5*Second, 200*Millisecond)
+			} with io {
+				Read(_) -> {
+					err := clock.Sleep(5 * Second)
+					if err != nil {
+						resume(core.Result[usize, error].Err(err))
+					} else {
+						resume(core.Result[usize, error].Ok(0))
+					}
+				}
+				Write(_) -> resume(core.Result[usize, error].Ok(0))
+				CloseWrite() -> {
+					_ = cw.Add(1)
+					resume(nil)
+				}
+			}
+		})
+		_ = clock.Sleep(15 * Millisecond)
+		s.Cancel()
 	}
 
-	t.Assert(closedWrite, "draining HandleConn calls CloseWrite() before exiting")
+	t.AssertEqUint(closedWrite.Load(), 1, "Scope.Cancel() triggered shielded CloseWrite() cleanly")
 }

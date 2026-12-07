@@ -20,58 +20,53 @@ func TestLiveLoopbackMultiClientCoroutinesAndGracefulDrain(t *testing.T, net Net
 	var addrBuf [64]byte
 	addr := ln.Addr(addrBuf[:])
 
-	drainCtx, cancelDrain := NewContext()
-	defer cancelDrain()
-
-	clientCtx, cancelClient := NewContext()
-	defer cancelClient()
-
 	var okCount Atomic[u64]
 
-	// Server runs M:N epoll FiberScope (4 CPU workers, 10,000 max coroutines)
-	scope srv := NewFiberScope(2, 4) {
-		srv.Go(func() {
-			_ = serve(ln, drainCtx, 4, 2*Second, 1*Second)
+	// Zero Context anywhere! Server runs M:N epoll FiberScope (4 CPU workers, 10,000 max coroutines)
+	scope conns := NewFiberScope(4, MaxConns) {
+		_ = conns.Go(func() {
+			acceptLoop(conns, ln, 2*Second, 500*Millisecond)
 		})
 
-		// Spawn 16 concurrent client coroutines against the server!
+		// Spawn 16 concurrent client coroutines using lexical timeout(2*Second)
 		scope clients := NewFiberScope(4, 16) {
 			for i := usize(0); i < 16; i++ {
-				clients.Go(func() {
-					conn, derr := net.DialTCP(clientCtx, addr)
-					if derr != nil {
-						return
-					}
-					defer conn.Close()
-
-					msg := const []byte("hello M:N fincore coroutines!\n")
-					wn, werr := conn.Write(clientCtx, msg)
-					if werr != nil || wn != len(msg) {
-						return
-					}
-					var rx [64]byte
-					rn, rerr := conn.Read(clientCtx, rx[:])
-					if rerr != nil || rn != len(msg) {
-						return
-					}
-					matchAll := true
-					for k := usize(0); k < len(msg); k++ {
-						if rx[k] != msg[k] {
-							matchAll = false
-							break
+				_ = clients.Go(func() {
+					timeout(2 * Second) {
+						conn, derr := net.DialTCP(addr)
+						if derr != nil {
+							return
 						}
-					}
-					if matchAll {
-						_ = okCount.Add(1)
+						defer conn.Close()
+
+						msg := const []byte("hello zero-ctx fincore coroutines!\n")
+						wn, werr := conn.Write(msg)
+						if werr != nil || wn != len(msg) {
+							return
+						}
+						var rx [64]byte
+						rn, rerr := conn.Read(rx[:])
+						if rerr != nil || rn != len(msg) {
+							return
+						}
+						matchAll := true
+						for k := usize(0); k < len(msg); k++ {
+							if rx[k] != msg[k] {
+								matchAll = false
+								break
+							}
+						}
+						if matchAll {
+							_ = okCount.Add(1)
+						}
 					}
 				})
 			}
 			clients.Wait()
 		}
 
-		// Trigger graceful drain and verify server exits cleanly
-		cancelDrain()
-		srv.Wait()
+		// Structured cancellation: wakes acceptLoop + all active connection coroutines atomically!
+		conns.Cancel()
 	}
 
 	t.AssertEqUint(okCount.Load(), 16, "all 16 concurrent client coroutines echoed byte-for-byte")

@@ -1,9 +1,10 @@
-// Package echo implements the core TCP echo protocol over FinCore's unified
-// `cap.ConnIO` algebraic effect — zero sockets required to test, zero GC,
-// dependent buffer sizing & return bounds, and two-tier totality.
-package echo with Context, ConnIO, Guarded
+// Package echo implements the core TCP echo protocol over a unified `ConnIO`
+// algebraic effect with FinCore's structured ambient cancellation (`timeout`,
+// `shield`, `Cancelled()`) — ZERO `Context` plumbing, zero sockets required to
+// test, zero GC, dependent buffer sizing & return bounds, and two-tier totality.
+package echo with Guarded
 
-import "std/cap"
+import "std/core"
 
 const (
 	BufSize      usize = 4096
@@ -22,6 +23,15 @@ func ConnBufType(bufSize usize) Type {
 // ConnBuf folds directly to `[4096]u8` with zero heap allocation.
 type ConnBuf = ConnBufType(BufSize)
 
+// ConnIO is a zero-Context algebraic effect for connection I/O.
+// Deadlines and cancellation flow lexically via `timeout(...)`, `shield(...)`,
+// and `Scope.Cancel()` — never via manual `ctx` parameter threading.
+type ConnIO effect {
+	Read(dst []byte) core.Result[usize, error]
+	Write(data const []byte) core.Result[usize, error]
+	CloseWrite() error
+}
+
 type Stats struct {
 	Bytes  u64
 	Frames u64
@@ -29,8 +39,8 @@ type Stats struct {
 
 // writeChunk writes up to len(data) bytes and statically guarantees `n <= len(data)`
 // via a dependent return refinement so callers slice `rem[n:]` with proven bounds.
-func writeChunk(ctx Context, io cap.ConnIO, data const []byte) (n usize where n <= len(data), err error) {
-	match io.Write(ctx, data) {
+func writeChunk(io ConnIO, data const []byte) (n usize where n <= len(data), err error) {
+	match io.Write(data) {
 		Err(e) -> return 0, e
 		Ok(w) -> {
 			if w > len(data) {
@@ -43,9 +53,9 @@ func writeChunk(ctx Context, io cap.ConnIO, data const []byte) (n usize where n 
 
 // WriteAll writes the entire slice `data` to `io`, handling partial writes.
 // Layer-2 Total: the compiler statically verifies termination via `decreases(len(rem))`.
-func WriteAll(ctx Context, io cap.ConnIO, data const []byte) error {
+func WriteAll(io ConnIO, data const []byte) error {
 	for rem := data; len(rem) > 0; decreases(len(rem)) {
-		n, err := writeChunk(ctx, io, rem)
+		n, err := writeChunk(io, rem)
 		if err != nil {
 			return err
 		}
@@ -57,26 +67,34 @@ func WriteAll(ctx Context, io cap.ConnIO, data const []byte) error {
 	return nil
 }
 
-// HandleConn echoes frames on `io` until EOF, idle timeout, error, or graceful drain.
-// Layer-3 Productive Coinduction (`with Guarded`): every loop iteration crosses `io.Read`.
-func HandleConn(drainCtx Context, hardCtx Context, io cap.ConnIO, idleTimeout u64) Stats with Guarded {
+// HandleConn echoes frames on `io` until EOF, idle timeout, error, or ambient cancellation.
+// Uses lexical `timeout(idleTimeout)` on reads and `shield(drainHorizon)` on in-flight writes
+// and graceful `CloseWrite()` — zero `drainCtx`/`hardCtx`/`readCtx` plumbing!
+func HandleConn(io ConnIO, idleTimeout u64, drainHorizon u64) Stats with Guarded {
 	var buf ConnBuf
 	var st Stats
 
-	for {
-		if drainCtx.Done() {
-			_ = io.CloseWrite()
-			return st
+	for Cancelled() == nil {
+		var r core.Result[usize, error]
+		timeout(idleTimeout) {
+			r = io.Read(buf[:])
 		}
-
-		readCtx := hardCtx.WithTimeout(idleTimeout)
-		match io.Read(readCtx, buf[:]) {
-			Err(_) -> return st
+		match r {
+			Err(e) -> {
+				if e == ErrCancelled || Cancelled() != nil {
+					break
+				}
+				return st
+			}
 			Ok(n) -> {
 				if n == 0 {
 					return st
 				}
-				if err := WriteAll(hardCtx, io, buf[:n]); err != nil {
+				var werr error = nil
+				shield(drainHorizon) {
+					werr = WriteAll(io, buf[:n])
+				}
+				if werr != nil {
 					return st
 				}
 				st.Bytes += u64(n)
@@ -84,4 +102,9 @@ func HandleConn(drainCtx Context, hardCtx Context, io cap.ConnIO, idleTimeout u6
 			}
 		}
 	}
+
+	shield(drainHorizon) {
+		_ = io.CloseWrite()
+	}
+	return st
 }
