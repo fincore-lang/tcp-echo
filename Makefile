@@ -6,11 +6,9 @@ build:
 	$(FINC) build -o tcp-echo .
 
 check:
-	$(FINC) check ./echo
 	$(FINC) check .
 
 test:
-	$(FINC) test -v ./echo
 	$(FINC) test -v .
 
 run: build

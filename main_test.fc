@@ -1,74 +1,72 @@
 package main
 
 import (
+	"std/fiber"
+	"std/log"
+	"std/net"
 	"std/testing"
-	"github.com/fincore-lang/tcp-echo/echo"
 )
 
-func TestParseWorkersClamping(t *testing.T) {
-	t.AssertEqUint(u64(parseWorkers("")), u64(DefaultWorkers), "empty defaults to 4")
-	t.AssertEqUint(u64(parseWorkers("0")), u64(DefaultWorkers), "zero defaults to 4")
-	t.AssertEqUint(u64(parseWorkers("abc")), u64(DefaultWorkers), "invalid defaults to 4")
-	t.AssertEqUint(u64(parseWorkers("1")), 1, "1 worker accepted")
-	t.AssertEqUint(u64(parseWorkers("8")), 8, "8 workers accepted")
-	t.AssertEqUint(u64(parseWorkers("999")), u64(MaxWorkers), "clamped to MaxWorkers (32)")
-}
-
-func TestLiveLoopbackMultiClientCoroutinesAndGracefulDrain(t *testing.T, net Net) with Guarded {
-	ln, err := net.ListenTCP("127.0.0.1:0")
+func TestLiveLoopback16ConcurrentPureFinCoreFibers(t *testing.T, sys Syscall, io Stdio, clock Clock) with Guarded {
+	n := net.FromSyscall(sys)
+	rt := fiber.FromSyscall(sys)
+	lg := log.New(io, clock, log.LevelInfo)
+	ln, err := n.ListenTCP("127.0.0.1:0")
 	t.Assert(err == nil, "ListenTCP on 127.0.0.1:0 succeeded")
+	lg.InfoKV("test server listening", "port", u64(ln.Port()))
 	var addrBuf [64]byte
 	addr := ln.Addr(addrBuf[:])
 
 	var okCount Atomic[u64]
+	okPtr := &okCount
 
-	// Zero Context anywhere! Server runs M:N epoll FiberScope (4 CPU workers, 10,000 max coroutines)
-	scope conns := NewFiberScope(4, MaxConns) {
-		_ = conns.Go(func() {
-			acceptLoop(conns, ln, 2*Second, 500*Millisecond)
+	{
+		conns := rt.NewScope(4, 10000)
+		var connsPtr const *fiber.Scope = &conns
+		var lnPtr const *net.Listener = &ln
+
+		conns.Go(func() {
+			for {
+				conn, aerr := lnPtr.Accept()
+				if aerr != nil {
+					break
+				}
+				connsPtr.Go(func() { _ = handleConn(conn, lg) })
+			}
 		})
 
-		// Spawn 16 concurrent client coroutines using lexical timeout(2*Second)
-		scope clients := NewFiberScope(4, 16) {
+		{
+			clients := rt.NewScope(4, 16)
 			for i := usize(0); i < 16; i++ {
-				_ = clients.Go(func() {
-					timeout(2 * Second) {
-						conn, derr := net.DialTCP(addr)
-						if derr != nil {
-							return
+				clients.Go(func() {
+					conn, derr := n.DialTCP(addr)
+					if derr != nil {
+						return
+					}
+					msg := const []byte("hello 38-line pure-fincore fibers!\n")
+					if conn.WriteAll(msg) != nil {
+						return
+					}
+					got, rerr := conn.Read()
+					if rerr != nil || len(got) != len(msg) {
+						return
+					}
+					matchAll := true
+					for k := usize(0); k < len(msg); k++ {
+						if got[k] != msg[k] {
+							matchAll = false
+							break
 						}
-						defer conn.Close()
-
-						msg := const []byte("hello zero-ctx fincore coroutines!\n")
-						wn, werr := conn.Write(msg)
-						if werr != nil || wn != len(msg) {
-							return
-						}
-						var rx [64]byte
-						rn, rerr := conn.Read(rx[:])
-						if rerr != nil || rn != len(msg) {
-							return
-						}
-						matchAll := true
-						for k := usize(0); k < len(msg); k++ {
-							if rx[k] != msg[k] {
-								matchAll = false
-								break
-							}
-						}
-						if matchAll {
-							_ = okCount.Add(1)
-						}
+					}
+					if matchAll {
+						_ = okPtr.Add(1)
 					}
 				})
 			}
-			clients.Wait()
 		}
 
-		// Structured cancellation: wakes acceptLoop + all active connection coroutines atomically!
 		conns.Cancel()
 	}
 
-	t.AssertEqUint(okCount.Load(), 16, "all 16 concurrent client coroutines echoed byte-for-byte")
-	_ = echo.BufSize
+	t.AssertEqUint(okCount.Load(), 16, "all 16 concurrent client fibers echoed byte-for-byte")
 }

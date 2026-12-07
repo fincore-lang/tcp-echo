@@ -23,9 +23,9 @@ jobs:
         run: |
           set -euo pipefail
           finc version
-          finc check ./echo
           finc check .
-          finc test -v ./echo
           finc test -v .
           finc build -o /tmp/tcp-echo .
           test -s /tmp/tcp-echo
+          finc build --target=windows -o /tmp/tcp-echo.exe .
+          test -s /tmp/tcp-echo.exe

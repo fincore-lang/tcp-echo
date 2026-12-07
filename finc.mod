@@ -1,3 +1,3 @@
 module github.com/fincore-lang/tcp-echo
 
-finc 0.40.0
+finc 0.41.0

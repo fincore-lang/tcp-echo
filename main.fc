@@ -1,143 +1,40 @@
-// FinCore v0.40.0 Zero-GC M:N Coroutine TCP Echo Server
-//
-// Zero `Context` plumbing anywhere (`drainCtx`, `hardCtx`, `readCtx` are gone!):
-//   - Structured ambient cancellation (`Signals.CancelOn(scope, ...)`, `Scope.Cancel()`,
-//     lexical `timeout(dur) { ... }`, lexical `shield(dur) { ... }`, `Cancelled()`)
-//   - M:N cooperative coroutines (`NewFiberScope(workers, MaxConns)`) multiplexed
-//     across a configurable pool of CPU worker threads (`ECHO_WORKERS`, 1..32) via epoll(7)
-//   - 10,000 concurrent connections in ONE contiguous demand-paged mmap region (32 KiB stacks)
-//   - Dependent types & refinements (`ConnBufType(BufSize)`, `Port`, `n <= len(data)`)
-//   - Unified algebraic effects (`echo.ConnIO`) & Koka-style `with` ZLayer sugar
-//   - Linear resource safety (`Listener`, `Conn` closed deterministically via `defer`)
-package main with Net, Listener, Conn, Signals, Stdio, Env, Scope, Guarded
+package main
 
 import (
-	"std/core"
-	"std/strconv"
-	"github.com/fincore-lang/tcp-echo/echo"
+	"std/fiber"
+	"std/log"
+	"std/net"
+	"std/signals"
 )
 
-const (
-	DefaultWorkers usize = 4
-	MaxWorkers     usize = 32
-	MaxConns       usize = 10000
-	DefaultAddr          = "0.0.0.0:8080"
-)
-
-// withConn wraps a linear `Conn` into a scoped `echo.ConnIO` effect layer and
-// guarantees deterministic `conn.Close()` on exit via `defer` — zero Context!
-func withConn(conn Conn, body func(echo.ConnIO) with Guarded) with Guarded {
-	defer conn.Close()
-	handle (io echo.ConnIO) {
-		body(io)
-	} with io {
-		Read(dst) -> {
-			n, err := conn.Read(dst)
-			if err != nil {
-				resume(core.Result[usize, error].Err(err))
-			} else {
-				resume(core.Result[usize, error].Ok(n))
-			}
+func handleConn(conn net.Conn, lg log.Logger) error with Guarded {
+	var peer [32]byte
+	lg.InfoStr("conn accepted", "remote", conn.PeerAddr(peer[:]))
+	var total u64 = 0
+	for {
+		data := conn.Read()?
+		if len(data) == 0 {
+			lg.InfoKV("conn closed", "bytes", total)
+			return nil
 		}
-		Write(data) -> {
-			n, err := conn.Write(data)
-			if err != nil {
-				resume(core.Result[usize, error].Err(err))
-			} else {
-				resume(core.Result[usize, error].Ok(n))
-			}
-		}
-		CloseWrite() -> resume(conn.CloseWrite())
+		conn.WriteAll(data)?
+		total += u64(len(data))
 	}
 }
 
-// parseWorkers parses a worker thread count string and clamps it to [1, MaxWorkers].
-func parseWorkers(raw string) usize {
-	if len(raw) == 0 {
-		return DefaultWorkers
-	}
-	v, ok := strconv.ParseUint(const []byte(raw), 10)
-	if !ok || v == 0 {
-		return DefaultWorkers
-	}
-	if v > u64(MaxWorkers) {
-		return MaxWorkers
-	}
-	return usize(v)
-}
-
-func resolveWorkers(env Env) usize {
-	if val, ok := env.GetEnv("ECHO_WORKERS"); ok {
-		return parseWorkers(val)
-	}
-	return DefaultWorkers
-}
-
-func resolveAddr(env Env) string {
-	if env.ArgsCount() >= 2 {
-		return env.Arg(1)
-	}
-	if val, ok := env.GetEnv("ECHO_ADDR"); ok && len(val) > 0 {
-		return val
-	}
-	return DefaultAddr
-}
-
-// acceptLoop runs inside `conns` so `conns.Cancel()` (or `sig.CancelOn(conns, ...)`)
-// wakes `ln.Accept()` and every active connection coroutine atomically via epoll!
-func acceptLoop(conns Scope, ln Listener, idleTimeout u64, drainHorizon u64) with Guarded {
-	defer ln.Close()
-
-	for Cancelled() == nil {
-		if err := conns.Ready(); err != nil {
-			break
-		}
-
+func main(n net.Net, sig signals.Signals, rt fiber.Runtime, io Stdio, clock Clock) error with Guarded {
+	lg := log.New(io, clock, log.LevelInfo)
+	ln := n.ListenTCP("0.0.0.0:8080")?
+	lg.InfoKV("tcp-echo listening", "port", u64(ln.Port()))
+	conns := rt.NewScope(4, 10000)
+	sig.CancelOn(&conns, signals.SIGINT, signals.SIGTERM)
+	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if Cancelled() != nil {
-				break
-			}
-			continue
+			break
 		}
-
-		// Automatic closure effect inference + Koka `with` ZLayer sugar!
-		_ = conns.Go(func() {
-			with io := withConn(conn)
-			_ = echo.HandleConn(io, idleTimeout, drainHorizon)
-		})
+		conns.Go(func() { _ = handleConn(conn, lg) })
 	}
-}
-
-func main(net Net, sig Signals, io Stdio, env Env) error with Guarded {
-	addr := resolveAddr(env)
-	workers := resolveWorkers(env)
-
-	// Static upper-bound guard required by E3014 (unbounded scope capacity check).
-	w := workers
-	if w < 1 {
-		w = DefaultWorkers
-	}
-	if w > MaxWorkers {
-		w = MaxWorkers
-	}
-
-	ln, err := net.ListenTCP(addr)
-	if err != nil {
-		return err
-	}
-
-	var addrBuf [64]byte
-	bound := ln.Addr(addrBuf[:])
-	var msgBuf [256]byte
-	n := formatTo(msgBuf[:], "tcp-echo listening on %s (workers=%d, max_conns=%d, buf=%d B)\n", bound, w, MaxConns, echo.BufSize)
-	_ = io.WriteStdout(msgBuf[:n])
-
-	scope conns := NewFiberScope(w, MaxConns) {
-		sig.CancelOn(conns, SIGINT, SIGTERM)
-		_ = conns.Go(func() {
-			acceptLoop(conns, ln, echo.IdleTimeout, echo.DrainHorizon)
-		})
-	}
+	lg.Info("tcp-echo shutting down")
 	return nil
 }
