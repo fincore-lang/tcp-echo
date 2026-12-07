@@ -1,0 +1,115 @@
+package echo
+
+import (
+	"std/cap"
+	"std/core"
+	"std/testing"
+)
+
+func TestConnBufDependentTypeAndPortRefinement(t *testing.T) {
+	var b ConnBuf
+	t.AssertEqUint(u64(len(b)), u64(BufSize), "ConnBuf folds to [4096]u8")
+	var p Port = 8080
+	t.AssertEqUint(u64(p), 8080, "Port refinement accepts non-zero port 8080")
+}
+
+func TestWriteAllHandlesPartialWrites(t *testing.T) {
+	ctx, cancel := NewContext()
+	defer cancel()
+
+	var out [32]byte
+	var pos usize = 0
+	var writeCalls u64 = 0
+
+	// Custom Tier-1 handler simulating 3-byte partial writes to exercise WriteAll's shrinking loop!
+	err := handle (io cap.ConnIO) {
+		WriteAll(ctx, io, const []byte("hello-fincore"))
+	} with io {
+		Read(_, _) -> resume(core.Result[usize, error].Ok(0))
+		Write(_, data) -> {
+			writeCalls++
+			n := len(data)
+			if n > 3 {
+				n = 3
+			}
+			for i := usize(0); i < n && pos < len(out); i++ {
+				out[pos] = data[i]
+				pos++
+			}
+			resume(core.Result[usize, error].Ok(n))
+		}
+		CloseWrite() -> resume(nil)
+	}
+
+	t.Assert(err == nil, "WriteAll succeeded across partial writes")
+	t.AssertEqUint(writeCalls, 5, "13 bytes written in 5 chunks of <=3 bytes")
+	t.AssertEqStr(out[:pos], "hello-fincore", "reassembled payload matches exactly")
+}
+
+func TestHandleConnZeroSocketInMemory(t *testing.T) with Guarded {
+	drainCtx, stopDrain := NewContext()
+	defer stopDrain()
+	hardCtx, stopHard := NewContext()
+	defer stopHard()
+
+	var out [64]byte
+	var written usize = 0
+
+	// Pure in-memory ConnIO mock (zero sockets, deterministic microsecond test!)
+	payload := "ping from fincore v0.40\n"
+	var readPos usize = 0
+	stats := handle (io cap.ConnIO) {
+		HandleConn(drainCtx, hardCtx, io, IdleTimeout)
+	} with io {
+		Read(_, dst) -> {
+			if readPos >= len(payload) {
+				resume(core.Result[usize, error].Ok(0))
+			} else {
+				n := usize(0)
+				for readPos < len(payload) && n < len(dst) {
+					dst[n] = payload[readPos]
+					n++
+					readPos++
+				}
+				resume(core.Result[usize, error].Ok(n))
+			}
+		}
+		Write(_, data) -> {
+			n := usize(0)
+			for i := usize(0); i < len(data) && written < len(out); i++ {
+				out[written] = data[i]
+				written++
+				n++
+			}
+			resume(core.Result[usize, error].Ok(n))
+		}
+		CloseWrite() -> resume(nil)
+	}
+
+	t.AssertEqUint(u64(readPos), u64(len(payload)), "readPos consumed entire payload")
+	t.AssertEqUint(u64(written), u64(len(payload)), "written captured entire payload")
+	t.AssertEqUint(stats.Frames, 1, "echoed 1 frame")
+	t.AssertEqUint(stats.Bytes, u64(len(payload)), "byte count matches payload")
+	t.AssertEqStr(out[:written], payload, "echoed output matches input byte-for-byte")
+}
+
+func TestHandleConnGracefulDrainCallsCloseWrite(t *testing.T) with Guarded {
+	drainCtx, cancelDrain := NewContext()
+	cancelDrain() // already draining!
+	hardCtx, cancelHard := NewContext()
+	defer cancelHard()
+
+	closedWrite := false
+	handle (io cap.ConnIO) {
+		_ = HandleConn(drainCtx, hardCtx, io, IdleTimeout)
+	} with io {
+		Read(_, _) -> resume(core.Result[usize, error].Ok(0))
+		Write(_, _) -> resume(core.Result[usize, error].Ok(0))
+		CloseWrite() -> {
+			closedWrite = true
+			resume(nil)
+		}
+	}
+
+	t.Assert(closedWrite, "draining HandleConn calls CloseWrite() before exiting")
+}

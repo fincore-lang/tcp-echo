@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout FinCore compiler
+        uses: actions/checkout@v4
+        with:
+          repository: fincore-lang/fincore
+          path: .fincore
+      - name: Build FinCore compiler (self-hosted seed)
+        run: |
+          make -C .fincore finc
+          echo "$GITHUB_WORKSPACE/.fincore/bin" >> "$GITHUB_PATH"
+      - name: Check, test, and build
+        run: |
+          set -euo pipefail
+          finc version
+          finc check ./echo
+          finc check .
+          finc test -v ./echo
+          finc test -v .
+          finc build -o /tmp/tcp-echo .
+          test -s /tmp/tcp-echo

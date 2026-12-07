@@ -1,0 +1,55 @@
+package main
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/tcp-echo/echo"
+)
+
+func TestLiveLoopbackTCPEchoAndGracefulDrain(t *testing.T, net Net) with Guarded {
+	ln, err := net.ListenTCP("127.0.0.1:0")
+	t.Assert(err == nil, "ListenTCP on 127.0.0.1:0 succeeded")
+	var addrBuf [64]byte
+	addr := ln.Addr(addrBuf[:])
+
+	drainCtx, cancelDrain := NewContext()
+	defer cancelDrain()
+
+	clientCtx, cancelClient := NewContext()
+	defer cancelClient()
+
+	scope srv := NewScope(2) {
+		srv.Go(func() {
+			_ = serve(ln, drainCtx, 2*Second, 1*Second)
+		})
+
+		conn, derr := net.DialTCP(clientCtx, addr)
+		t.Assert(derr == nil, "DialTCP connected to loopback echo server")
+		if derr == nil {
+			defer conn.Close()
+
+			msg1 := const []byte("hello fincore v0.40!\n")
+			wn1, werr1 := conn.Write(clientCtx, msg1)
+			t.Assert(werr1 == nil && wn1 == len(msg1), "client sent first frame")
+
+			var rx1 [64]byte
+			rn1, rerr1 := conn.Read(clientCtx, rx1[:])
+			t.Assert(rerr1 == nil, "client read echoed first frame")
+			t.AssertEqStr(rx1[:rn1], "hello fincore v0.40!\n", "first echoed frame matches")
+
+			msg2 := const []byte("zero-gc dependent effects")
+			wn2, werr2 := conn.Write(clientCtx, msg2)
+			t.Assert(werr2 == nil && wn2 == len(msg2), "client sent second frame")
+
+			var rx2 [64]byte
+			rn2, rerr2 := conn.Read(clientCtx, rx2[:])
+			t.Assert(rerr2 == nil, "client read echoed second frame")
+			t.AssertEqStr(rx2[:rn2], "zero-gc dependent effects", "second echoed frame matches")
+		}
+
+		// Trigger graceful drain and verify server exits cleanly within timeout
+		cancelDrain()
+		srv.Wait()
+	}
+
+	_ = echo.BufSize
+}

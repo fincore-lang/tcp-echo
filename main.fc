@@ -1,0 +1,116 @@
+// FinCore v0.40.0 Zero-GC TCP Echo Server
+//
+// Showcases FinCore's Minimal & Dependent Core:
+//   - Dependent types & refinements (`ConnBufType(BufSize)`, `Port`, `n <= len(data)`)
+//   - Unified algebraic effects (`cap.ConnIO`) & Koka-style `with` ZLayer sugar
+//   - Linear resource safety (`Listener`, `Conn` closed deterministically via `defer`)
+//   - Two-tier totality (Layer-2 Total `WriteAll` + Layer-3 `with Guarded` server loop)
+//   - Bounded structured concurrency (`scope conns := NewScope(MaxConns)`) with
+//     automatic closure effect inference and graceful SIGINT/SIGTERM drain.
+package main with Net, Listener, Conn, Signals, Stdio, Env, Context, Guarded
+
+import (
+	"std/cap"
+	"std/core"
+	"github.com/fincore-lang/tcp-echo/echo"
+)
+
+const (
+	MaxConns    = 1024
+	DefaultAddr = "0.0.0.0:8080"
+)
+
+// withConn wraps a linear `Conn` into a scoped `cap.ConnIO` effect layer and
+// guarantees deterministic `conn.Close()` on exit via `defer`.
+func withConn(conn Conn, body func(cap.ConnIO) with Guarded) with Guarded {
+	defer conn.Close()
+	handle (io cap.ConnIO) {
+		body(io)
+	} with io {
+		Read(ctx, dst) -> {
+			n, err := conn.Read(ctx, dst)
+			if err != nil {
+				resume(core.Result[usize, error].Err(err))
+			} else {
+				resume(core.Result[usize, error].Ok(n))
+			}
+		}
+		Write(ctx, data) -> {
+			n, err := conn.Write(ctx, data)
+			if err != nil {
+				resume(core.Result[usize, error].Err(err))
+			} else {
+				resume(core.Result[usize, error].Ok(n))
+			}
+		}
+		CloseWrite() -> resume(conn.CloseWrite())
+	}
+}
+
+// serve accepts connections on `ln` until `drainCtx` is cancelled, then drains
+// active connections cleanly up to `drainHorizon`.
+func serve(ln Listener, drainCtx Context, idleTimeout u64, drainHorizon u64) error with Guarded {
+	defer ln.Close()
+
+	hardCtx, cancelHard := NewContext()
+	defer cancelHard()
+
+	scope conns := NewScope(MaxConns) {
+		for {
+			if err := conns.Ready(drainCtx); err != nil {
+				break
+			}
+
+			conn, err := ln.Accept(drainCtx)
+			if err != nil {
+				if drainCtx.Done() {
+					break
+				}
+				continue
+			}
+
+			// Automatic closure effect inference + Koka `with` ZLayer sugar!
+			conns.Go(func() {
+				with io := withConn(conn)
+				_ = echo.HandleConn(drainCtx, hardCtx, io, idleTimeout)
+			})
+		}
+
+		if !conns.WaitTimeout(drainHorizon) {
+			cancelHard()
+			conns.Wait()
+		}
+	}
+
+	return nil
+}
+
+func resolveAddr(env Env) string {
+	if env.ArgsCount() >= 2 {
+		return env.Arg(1)
+	}
+	if val, ok := env.GetEnv("ECHO_ADDR"); ok && len(val) > 0 {
+		return val
+	}
+	return DefaultAddr
+}
+
+func main(net Net, sig Signals, io Stdio, env Env) error with Guarded {
+	addr := resolveAddr(env)
+
+	ln, err := net.ListenTCP(addr)
+	if err != nil {
+		return err
+	}
+
+	var addrBuf [64]byte
+	bound := ln.Addr(addrBuf[:])
+	var msgBuf [192]byte
+	n := formatTo(msgBuf[:], "tcp-echo listening on %s (max_conns=%d, buf=%d B)\n", bound, MaxConns, echo.BufSize)
+	_ = io.WriteStdout(msgBuf[:n])
+
+	drainCtx, stopSignals := sig.NotifyContext(SIGINT, SIGTERM)
+	defer stopSignals()
+
+	return serve(ln, drainCtx, echo.IdleTimeout, echo.DrainHorizon)
+}
