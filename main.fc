@@ -26,6 +26,7 @@ func main(n net.Net, sig signals.Signals, rt fiber.Runtime, io Stdio, clock Cloc
 	lg := log.New(io, clock, log.LevelInfo)
 	ln := n.ListenTCP("0.0.0.0:8080")?
 	lg.InfoKV("tcp-echo listening", "port", u64(ln.Port()))
+	sig.Block(signals.SIGINT, signals.SIGTERM)
 	conns := rt.NewScope(4, 10000)
 	sig.CancelOn(&conns, signals.SIGINT, signals.SIGTERM)
 	for {
