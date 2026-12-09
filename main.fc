@@ -9,12 +9,13 @@ import (
 
 func handleConn(conn net.Conn, lg log.Logger) error with Guarded {
 	var peer [32]byte
-	lg.InfoStr("conn accepted", "remote", conn.PeerAddr(peer[:]))
+	clog := lg.With().Str("remote", conn.PeerAddr(peer[:])).Logger()
+	clog.Info().Msg("conn accepted")
 	var total u64 = 0
 	for {
 		data := conn.Read()?
 		if len(data) == 0 {
-			lg.InfoKV("conn closed", "bytes", total)
+			clog.Info().Uint("bytes", total).Msg("conn closed")
 			return nil
 		}
 		conn.WriteAll(data)?
@@ -25,7 +26,7 @@ func handleConn(conn net.Conn, lg log.Logger) error with Guarded {
 func main(n net.Net, sig signals.Signals, rt fiber.Runtime, io Stdio, clock Clock) error with Guarded {
 	lg := log.New(io, clock, log.LevelInfo)
 	ln := n.ListenTCP("0.0.0.0:8080")?
-	lg.InfoKV("tcp-echo listening", "port", u64(ln.Port()))
+	lg.Info().Uint("port", u64(ln.Port())).Msg("tcp-echo listening")
 	sig.Block(signals.SIGINT, signals.SIGTERM)
 	conns := rt.NewScope(4, 10000)
 	sig.CancelOn(&conns, signals.SIGINT, signals.SIGTERM)
@@ -36,6 +37,6 @@ func main(n net.Net, sig signals.Signals, rt fiber.Runtime, io Stdio, clock Cloc
 		}
 		conns.Go(func() { _ = handleConn(conn, lg) })
 	}
-	lg.Info("tcp-echo shutting down")
+	lg.Info().Msg("tcp-echo shutting down")
 	return nil
 }

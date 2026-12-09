@@ -13,7 +13,7 @@ func TestLiveLoopback16ConcurrentPureFinCoreFibers(t *testing.T, sys Syscall, io
 	lg := log.New(io, clock, log.LevelInfo)
 	ln, err := n.ListenTCP("127.0.0.1:0")
 	t.Assert(err == nil, "ListenTCP on 127.0.0.1:0 succeeded")
-	lg.InfoKV("test server listening", "port", u64(ln.Port()))
+	lg.Info().Uint("port", u64(ln.Port())).Msg("test server listening")
 	var addrBuf [64]byte
 	addr := ln.Addr(addrBuf[:])
 
